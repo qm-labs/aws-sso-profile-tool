@@ -175,26 +175,67 @@ Write-Host "Succeeded"
 $regUrl = $authOutput.verificationUriComplete
 $deviceCode = $authOutput.deviceCode
 
+# Fall back to the OIDC spec defaults if those fields are missing
+$expiresIn = if ($authOutput.expiresIn) { [int]$authOutput.expiresIn } else { 600 }
+$interval = if ($authOutput.interval) { [int]$authOutput.interval } else { 5 }
+
 Write-Host ""
 Write-Host "Open the following URL in your browser and sign in, then click the Allow button:"
 Write-Host ""
 Write-Host $regUrl
 Write-Host ""
-Read-Host "Press <ENTER> after you have signed in to continue..."
+Write-Host "Press <ENTER> after you have signed in to continue"
+Read-Host "(if you are not done yet, this tool keeps waiting until you are)"
 
-# Get access token
+# Get access token. The <ENTER> above is only a hint: authorization is
+# confirmed by polling create-token until it succeeds, so pressing <ENTER>
+# early is harmless.
 Write-Host -NoNewline "Getting access token... "
 
-$tokenJson = aws sso-oidc create-token --client-id $clientId --client-secret $secret --grant-type 'urn:ietf:params:oauth:grant-type:device_code' --device-code $deviceCode --region $Region --output json 2>&1
+$deadline = (Get-Date).AddSeconds($expiresIn)
+$tokenOutput = $null
 
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Failed"
-    Write-Error "$tokenJson"
-    return
+while ($true) {
+    $tokenJson = aws sso-oidc create-token --client-id $clientId --client-secret $secret --grant-type 'urn:ietf:params:oauth:grant-type:device_code' --device-code $deviceCode --region $Region --output json 2>&1
+
+    if ($LASTEXITCODE -eq 0) {
+        $tokenOutput = $tokenJson | ConvertFrom-Json
+        Write-Host "Succeeded"
+        break
+    }
+
+    $tokenErr = $tokenJson | Out-String
+
+    if ($tokenErr -match 'AuthorizationPendingException|authorization_pending') {
+        if ((Get-Date) -ge $deadline) {
+            Write-Host "Failed"
+            Write-Host "Timed out waiting for sign-in. Please re-run this script."
+            return
+        }
+        Write-Host -NoNewline "."
+        Start-Sleep -Seconds $interval
+    }
+    elseif ($tokenErr -match 'SlowDownException|slow_down') {
+        $interval = $interval + 5
+        if ((Get-Date) -ge $deadline) {
+            Write-Host "Failed"
+            Write-Host "Timed out waiting for sign-in. Please re-run this script."
+            return
+        }
+        Write-Host -NoNewline "."
+        Start-Sleep -Seconds $interval
+    }
+    elseif ($tokenErr -match 'ExpiredTokenException|expired_token') {
+        Write-Host "Failed"
+        Write-Host "The device code expired before sign-in completed. Please re-run this script."
+        return
+    }
+    else {
+        Write-Host "Failed"
+        Write-Error $tokenErr
+        return
+    }
 }
-
-$tokenOutput = $tokenJson | ConvertFrom-Json
-Write-Host "Succeeded"
 
 $token = $tokenOutput.accessToken
 

@@ -186,31 +186,91 @@ else
     echo "Succeeded"
 fi
 
-regurl=$(awk '{print $6}' <<< "$out")
+# Fields of start-device-authorization --output text, in alphabetical key order:
+# deviceCode expiresIn interval userCode verificationUri verificationUriComplete
 devicecode=$(awk '{print $1}' <<< "$out")
+expiresin=$(awk '{print $2}' <<< "$out")
+interval=$(awk '{print $3}' <<< "$out")
+regurl=$(awk '{print $6}' <<< "$out")
+
+# Fall back to the OIDC spec defaults if those fields are missing or non-numeric
+case "$expiresin" in ''|*[!0-9]*) expiresin=600 ;; esac
+case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
 
 echo
 echo "Open the following URL in your browser and sign in, then click the Allow button:"
 echo
 echo "$regurl"
 echo
-echo "Press <ENTER> after you have signed in to continue..."
+echo "Press <ENTER> after you have signed in to continue"
+echo "(if you are not done yet, this tool keeps waiting until you are)..."
 
 read continue < /dev/tty
 
-# Get the access token for use in the remaining API calls
+# Get the access token for use in the remaining API calls.
+# The <ENTER> above is only a hint: authorization is confirmed by polling
+# create-token until it succeeds, so pressing <ENTER> early is harmless.
 
 printf "%s" "Getting access token... "
 
-out=$(aws sso-oidc create-token --client-id "$clientid" --client-secret "$secret" --grant-type 'urn:ietf:params:oauth:grant-type:device_code' --device-code "$devicecode" --region "$region" --output text)
+tokenerrfile="$(mktemp /tmp/sso.token.XXXXXX)"
+trap '{ rm -f "$tokenerrfile"; echo; exit 255; }' SIGINT SIGTERM
 
-if [ $? -ne 0 ];
-then
-    echo "Failed"
-    exit 1
-else
-    echo "Succeeded"
-fi
+deadline=$(( $(date +%s) + expiresin ))
+
+while true ;
+do
+    out=$(aws sso-oidc create-token --client-id "$clientid" --client-secret "$secret" --grant-type 'urn:ietf:params:oauth:grant-type:device_code' --device-code "$devicecode" --region "$region" --output text 2> "$tokenerrfile")
+
+    if [ $? -eq 0 ];
+    then
+	echo "Succeeded"
+	break
+    fi
+
+    tokenerr=$(cat "$tokenerrfile")
+
+    case "$tokenerr" in
+	*AuthorizationPendingException*|*authorization_pending*)
+	    if [ "$(date +%s)" -ge "$deadline" ];
+	    then
+		echo "Failed"
+		echo "Timed out waiting for sign-in. Please re-run $0."
+		rm -f "$tokenerrfile"
+		exit 1
+	    fi
+	    printf "%s" "."
+	    sleep "$interval"
+	    ;;
+	*SlowDownException*|*slow_down*)
+	    interval=$(( interval + 5 ))
+	    if [ "$(date +%s)" -ge "$deadline" ];
+	    then
+		echo "Failed"
+		echo "Timed out waiting for sign-in. Please re-run $0."
+		rm -f "$tokenerrfile"
+		exit 1
+	    fi
+	    printf "%s" "."
+	    sleep "$interval"
+	    ;;
+	*ExpiredTokenException*|*expired_token*)
+	    echo "Failed"
+	    echo "The device code expired before sign-in completed. Please re-run $0."
+	    rm -f "$tokenerrfile"
+	    exit 1
+	    ;;
+	*)
+	    echo "Failed"
+	    echo "$tokenerr" >&2
+	    rm -f "$tokenerrfile"
+	    exit 1
+	    ;;
+    esac
+done
+
+rm -f "$tokenerrfile"
+trap - SIGINT SIGTERM
 
 token=$(awk '{print $1}' <<< "$out")
 
