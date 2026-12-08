@@ -140,6 +140,18 @@ if ($overwrite) {
     "" | Set-Content -Path $ProfileFile -NoNewline
 }
 
+# A stale AWS_PROFILE / AWS_DEFAULT_PROFILE makes every aws call below fail with
+# "The config profile (...) could not be found", especially after the config file
+# was just emptied. None of the calls need a profile, so clear them. Environment
+# variables are process-wide, so this also affects the calling session: say so.
+foreach ($var in 'AWS_PROFILE', 'AWS_DEFAULT_PROFILE') {
+    $value = [Environment]::GetEnvironmentVariable($var, 'Process')
+    if ($value) {
+        Write-Host "Clearing `$env:$var (was '$value') for this session."
+        Remove-Item "Env:$var"
+    }
+}
+
 # Register client
 Write-Host ""
 Write-Host -NoNewline "Registering client... "

@@ -148,6 +148,12 @@ if [ "$overwrite" = true ]; then
     > "$profilefile"
 fi
 
+# A stale AWS_PROFILE / AWS_DEFAULT_PROFILE in the caller's environment makes
+# every aws call below fail with "The config profile (...) could not be found",
+# especially after the config file was just emptied. None of the calls need a
+# profile, so ignore them (this only affects the script's own process).
+unset AWS_PROFILE AWS_DEFAULT_PROFILE
+
 if [[ $(aws --version) == aws-cli/1* ]]
 then
     echo "ERROR: $0 requires AWS CLI v2 or higher"
